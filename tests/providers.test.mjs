@@ -417,6 +417,8 @@ test('pc-monitor calculates myTOKYOGAS rates, parses nvidia-smi, and tracks boot
     assert.equal(s1.uptime.seconds, 36000)
     assert.ok(s1.energy.bootKwh > 1.0)
     assert.ok(s1.energy.bootYen > 30)
+    assert.ok(s1.energy.projected30dKwh > 70)
+    assert.ok(s1.energy.projected30dYen > 2000)
 
     simNow = baseTime + 60_000
     const s2 = await monitor.sample({ tariffTier: 'tier2' }, simNow)

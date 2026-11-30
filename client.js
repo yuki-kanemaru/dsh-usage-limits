@@ -120,6 +120,9 @@ window.__ModuleLoader__.load({
         pcBootCost: 'Cost this boot',
         pcTodayCost: 'Cost today',
         pcMonthCost: 'Cost this month',
+        pcProjected30d: '30d projection',
+        pcProjectedSub: 'Avg {w}W · {kwh} kWh',
+        pcProjectedShort: '30d {yen}',
         pcPower: 'Est. power',
         pcRate: 'Applied rate',
         pcMeasuredGpu: 'GPU {w}W live',
@@ -239,6 +242,9 @@ window.__ModuleLoader__.load({
         pcBootCost: '起動中の電気代',
         pcTodayCost: '本日の電気代',
         pcMonthCost: '今月の電気代',
+        pcProjected30d: '30日予測 (つけっぱ)',
+        pcProjectedSub: '平均 {w}W · {kwh} kWh',
+        pcProjectedShort: '30日予測 {yen}',
         pcPower: '推定消費電力',
         pcRate: '適用単価',
         pcMeasuredGpu: 'GPU {w}W 実測',
@@ -581,6 +587,9 @@ window.__ModuleLoader__.load({
       if (pc.energy?.bootYen !== undefined) {
         const rateStr = pc.power?.hourlyYen !== undefined ? ` (${formatYen(pc.power.hourlyYen)}/h)` : ''
         parts.push(`${formatYen(pc.energy.bootYen)}${rateStr}`)
+      }
+      if (pc.energy?.projected30dYen !== undefined) {
+        parts.push(t('pcProjectedShort', { yen: formatYen(pc.energy.projected30dYen) }))
       }
       return parts.join(' · ')
     }
@@ -2113,6 +2122,17 @@ window.__ModuleLoader__.load({
                     value: formatYen(pc.energy?.monthYen),
                     sub: `${(pc.energy?.monthKwh ?? 0).toFixed(2)} kWh`,
                   })
+                  if (pc.energy?.projected30dYen !== undefined) {
+                    tiles.push({
+                      key: 'projected30d',
+                      label: t('pcProjected30d'),
+                      value: formatYen(pc.energy.projected30dYen),
+                      sub: t('pcProjectedSub', {
+                        w: Math.round(pc.energy.avgWatts ?? pc.power?.wallWatts ?? 0),
+                        kwh: (pc.energy.projected30dKwh ?? 0).toFixed(1),
+                      }),
+                    })
+                  }
                   tiles.push({
                     key: 'power',
                     label: t('pcPower'),
