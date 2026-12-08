@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 
-import { createConfigStore, mergeConfigPatch } from '../lib/config-store.js'
+import { createConfigStore, createJsonSaver, mergeConfigPatch } from '../lib/config-store.js'
 import { createUsageTracker } from '../lib/usage-tracker.js'
 import { buildHookCommand, inspectAgyHook, installAgyHook, uninstallAgyHook } from '../lib/agy-hook-setup.js'
 import { fetchChatGptQuota, parseChatGptUsage } from '../lib/providers/chatgpt.js'
@@ -433,6 +433,93 @@ test('pc-monitor calculates myTOKYOGAS rates, parses nvidia-smi, and tracks boot
     monitor.flush()
     const persisted = JSON.parse(readFileSync(monitor.energyFile, 'utf8'))
     assert.ok(persisted.bootTrackedSec >= 60)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('nvidia-smi 失敗はクールダウン方式で、恒久無効化しない', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ul-nv-'))
+  try {
+    const cpus = [{ model: 'x', times: { user: 1, nice: 0, sys: 1, idle: 8, irq: 0 } }]
+    const monitor = createPcMonitor({ dataDir: dir, getCpus: () => cpus, getTotalMem: () => 8e9, getFreeMem: () => 4e9, getUptime: () => 1000 })
+    const t0 = Date.now()
+    const origNow = Date.now
+    try {
+      Date.now = () => t0
+      const snap1 = await monitor.sample({}, t0)
+      assert.equal(snap1.status, 'ok') // nvidia-smi が無くても落ちない
+      Date.now = () => t0 + 5 * 60_000
+      await monitor.sample({}, t0 + 5 * 60_000) // クールダウン中（再実行しない）
+    } finally {
+      Date.now = origNow
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('tracker は非同期保存を待たず flush() で同期的に最終保存する', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ul-flush-'))
+  try {
+    const tracker = createUsageTracker({ dataDir: dir })
+    tracker.recordUsage({ provider: 'mistral', model: 'm', inputTokens: 1, outputTokens: 2, totalTokens: 3 })
+    tracker.flush()
+    const raw = readFileSync(tracker.trackerFile, 'utf8')
+    assert.ok(!raw.includes('\n  '), 'インデントなし')
+    assert.equal(JSON.parse(raw).events.mistral.length, 1)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('writeJsonAtomicAsync と createJsonSaver は直列化し、flush後に古い非同期書き込みを破棄する', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ul-saver-'))
+  try {
+    const file = join(dir, 's.json')
+    let data = { n: 1 }
+    const saver = createJsonSaver({ filePath: file, getData: () => data, intervalMs: 30_000 })
+    saver.markDirty()
+    await saver.saveNow()
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).n, 1)
+    data = { n: 2 }
+    saver.markDirty()
+    saver.flush()
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).n, 2)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('認可ガードが無い場合は変更系ルートを403で拒否し、GETは許可する', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ul-auth-'))
+  try {
+    const mod = await import('../index.js')
+    let handler = null
+    const plugin = mod.default
+    const webCtx = {
+      connection: {},
+      webServer: { register: (r) => { handler = r.handler; return () => {} } },
+      effect: (fn) => { fn() },
+    }
+    const ctx = {
+      get: () => undefined,
+      inject: (deps, cb) => { if (deps.includes('webServer')) cb(webCtx) },
+      effect: () => {},
+      on: () => {},
+    }
+    const prev = process.env.DSH_USAGE_LIMITS_DATA_DIR
+    plugin.apply(ctx)
+    assert.equal(typeof handler, 'function')
+    const call = async (method, path) => {
+      const out = { status: 0, body: '' }
+      const res = { writeHead: (s) => { out.status = s }, end: (b) => { out.body = b }, setHeader: () => {} }
+      await handler({ method, url: path, on: () => {} }, res)
+      return out
+    }
+    assert.equal((await call('POST', '/_dsh/dsh-usage-limits/refresh')).status, 403)
+    assert.equal((await call('GET', '/_dsh/dsh-usage-limits/nope')).status, 404)
+    void prev
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

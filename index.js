@@ -13,7 +13,7 @@ import { createConfigStore, PROVIDER_IDS } from './lib/config-store.js'
 import { readRequestBody } from './lib/http-body.js'
 import { createUsageTracker } from './lib/usage-tracker.js'
 import { createPcMonitor } from './lib/pc-monitor.js'
-import { inspectAgyHook, installAgyHook, uninstallAgyHook } from './lib/agy-hook-setup.js'
+import { inspectAgyHook, installAgyHook, resolveAgySettingsPath, uninstallAgyHook } from './lib/agy-hook-setup.js'
 import { fetchChatGptQuota } from './lib/providers/chatgpt.js'
 import { fetchClaudeQuota } from './lib/providers/claude.js'
 import { fetchGeminiQuota } from './lib/providers/gemini.js'
@@ -22,6 +22,11 @@ import { fetchMistralQuota } from './lib/providers/mistral.js'
 export const name = 'dsh-usage-limits'
 const ROUTE_PREFIX = '/_dsh/dsh-usage-limits'
 const LOG_TAG = '[dsh-usage-limits]'
+// PCサンプル間隔: 可視クライアントがいる（直近の /status 要求が VISIBLE_WINDOW_MS 以内）ときは短く、いないときは長く。
+const PC_INTERVAL_VISIBLE_MS = 15_000
+const PC_INTERVAL_IDLE_MS = 60_000
+const VISIBLE_WINDOW_MS = 60_000
+const AGY_HOOK_CACHE_TTL_MS = 5_000
 
 function respondJson(res, status, payload) {
   res.writeHead(status, {
@@ -61,6 +66,39 @@ export function createUsageLimitsService(options = {}) {
   const fetchedWithoutCredentials = new Set()
   let lastAgyCacheMtimeMs = 0
   let pcInFlight = null
+  let lastStatusRequestAt = 0
+  let agyHookCache = null
+
+  function noteStatusRequest(nowMs = Date.now()) {
+    lastStatusRequestAt = nowMs
+  }
+
+  function getPcIntervalMs(nowMs = Date.now()) {
+    return nowMs - lastStatusRequestAt < VISIBLE_WINDOW_MS ? PC_INTERVAL_VISIBLE_MS : PC_INTERVAL_IDLE_MS
+  }
+
+  function invalidateAgyHookCache() {
+    agyHookCache = null
+  }
+
+  // settings.json の mtime/size をキーに5秒TTLでキャッシュ（getSnapshot が頻繁に呼ばれるため）。
+  function inspectAgyHookCached() {
+    const nowMs = Date.now()
+    const settingsPath = resolveAgySettingsPath()
+    let key = 'missing'
+    try {
+      const st = statSync(settingsPath)
+      key = `${st.mtimeMs}:${st.size}`
+    } catch {
+      // 未作成。
+    }
+    if (agyHookCache && agyHookCache.key === key && nowMs - agyHookCache.at < AGY_HOOK_CACHE_TTL_MS) {
+      return agyHookCache.value
+    }
+    const value = inspectAgyHook({ dataDir: configStore.dataDir })
+    agyHookCache = { key, at: nowMs, value }
+    return value
+  }
 
   function readAgyCacheMtimeMs() {
     try {
@@ -255,7 +293,7 @@ export function createUsageLimitsService(options = {}) {
       providers,
       pc: pcSnap,
       order: PROVIDER_IDS,
-      agyHook: inspectAgyHook({ dataDir: configStore.dataDir }),
+      agyHook: inspectAgyHookCached(),
       serverTime: Date.now(),
     }
   }
@@ -310,6 +348,7 @@ export function createUsageLimitsService(options = {}) {
 
   async function manageAgyHook(action, force = false) {
     let outcome
+    invalidateAgyHookCache()
     if (action === 'install') {
       outcome = installAgyHook({ force, dataDir: configStore.dataDir })
     } else if (action === 'uninstall') {
@@ -317,6 +356,7 @@ export function createUsageLimitsService(options = {}) {
     } else {
       outcome = { ok: true, ...inspectAgyHook({ dataDir: configStore.dataDir }) }
     }
+    invalidateAgyHookCache()
     await refreshOne('gemini')
     return {
       ...outcome,
@@ -337,6 +377,8 @@ export function createUsageLimitsService(options = {}) {
     refreshOne,
     refreshPc,
     hasNewerAgyCache,
+    noteStatusRequest,
+    getPcIntervalMs,
     needsCredentialRetry,
     updateConfig,
     setMistralCookie,
@@ -526,7 +568,11 @@ export function apply(ctx) {
         if (service.hasNewerAgyCache()) {
           void service.refreshOne('gemini')
         }
-        if (service.configStore.get().pc?.enabled) {
+      }
+      // PC計測は別間隔（可視クライアントなし: 60秒 / あり: 15秒）。プロバイダー更新とは独立。
+      if (service.configStore.get().pc?.enabled) {
+        const last = service.pcMonitor.getLastSnapshot()
+        if (!last || typeof last.fetchedAt !== 'number' || Date.now() - last.fetchedAt >= service.getPcIntervalMs()) {
           void service.refreshPc(false)
         }
       }
@@ -542,6 +588,7 @@ export function apply(ctx) {
 
   const ROUTES = {
     status: async () => {
+      service.noteStatusRequest()
       const snap = service.getSnapshot()
       const anyLoading = PROVIDER_IDS.some((id) => snap.providers[id]?.status === 'loading')
       if (anyLoading) {
@@ -556,7 +603,7 @@ export function apply(ctx) {
       if (service.hasNewerAgyCache()) {
         tasks.push(service.refreshOne('gemini'))
       }
-      if (snap.pc?.enabled && (!snap.pc.fetchedAt || Date.now() - snap.pc.fetchedAt >= 20000)) {
+      if (snap.pc?.enabled && (!snap.pc.fetchedAt || Date.now() - snap.pc.fetchedAt >= service.getPcIntervalMs())) {
         tasks.push(service.refreshPc(false))
       }
       if (tasks.length > 0) {
@@ -598,15 +645,19 @@ export function apply(ctx) {
           path: ROUTE_PREFIX,
           handler: async (req, res) => {
             try {
-              const rejection =
-                typeof webCtx.connection?.requestRejection === 'function'
-                  ? webCtx.connection.requestRejection(req)
-                  : undefined
+              const hasGuard = typeof webCtx.connection?.requestRejection === 'function'
+              const rejection = hasGuard ? webCtx.connection.requestRejection(req) : undefined
               if (rejection !== undefined) {
                 respondJson(res, rejection, {
                   ok: false,
                   error: rejection === 401 ? 'authentication required' : 'request rejected',
                 })
+                return
+              }
+
+              // fail-closed: 認可判定が使えないときは、読み取り（GET/HEAD）以外をすべて拒否する。
+              if (!hasGuard && req.method !== 'GET' && req.method !== 'HEAD') {
+                respondJson(res, 403, { ok: false, error: 'authorization unavailable' })
                 return
               }
 

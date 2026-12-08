@@ -2496,8 +2496,12 @@ window.__ModuleLoader__.load({
         ctx.effect(() => {
           void store.loadStatus()
           let lastFetch = Date.now()
+          let timer = null
+          const isHidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden'
+          // /status はサーバー側でプロバイダーの外部APIを再取得しない軽量取得。
+          // 通常は refreshIntervalSec の間隔、PC表示が有効なときだけPC値更新のため15秒間隔にする。
           const tick = () => {
-            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+            if (isHidden()) return
             const cfg = store.getState().snapshot?.config
             const baseMs = ((cfg?.refreshIntervalSec) || 180) * 1000
             const intervalMs = cfg?.pc?.enabled ? Math.min(15000, baseMs) : baseMs
@@ -2506,13 +2510,28 @@ window.__ModuleLoader__.load({
               void store.loadStatus()
             }
           }
-          const timer = window.setInterval(tick, 15000)
-          const onVis = () => {
-            if (document.visibilityState === 'visible') tick()
+          const start = () => {
+            if (timer === null) timer = window.setInterval(tick, 15000)
           }
+          const stop = () => {
+            if (timer !== null) {
+              window.clearInterval(timer)
+              timer = null
+            }
+          }
+          // 非表示の間は setInterval 自体を止め、表示に戻ったら即 tick して再開する。
+          const onVis = () => {
+            if (isHidden()) {
+              stop()
+            } else {
+              tick()
+              start()
+            }
+          }
+          if (!isHidden()) start()
           document.addEventListener('visibilitychange', onVis)
           return () => {
-            window.clearInterval(timer)
+            stop()
             document.removeEventListener('visibilitychange', onVis)
           }
         }, 'dsh-usage-limits: polling')
