@@ -51,6 +51,10 @@ window.__ModuleLoader__.load({
         disabled: 'Off',
         resetIn: 'Resets in {left}',
         updated: 'Updated {time}',
+        staleSince: 'Last fetched {ago} · fetch failed',
+        retryIn: 'Retrying in {min} min',
+        authPaused: 'Auto-refresh paused until you re-login',
+        saving: 'Saving…',
         noWindows: 'No quota windows reported yet.',
         providersBar: 'Visible providers',
         settingsTitle: 'Settings',
@@ -173,6 +177,10 @@ window.__ModuleLoader__.load({
         disabled: 'OFF',
         resetIn: 'リセットまで {left}',
         updated: '更新 {time}',
+        staleSince: '前回取得: {ago}・取得失敗',
+        retryIn: '{min}分後に再試行',
+        authPaused: '再ログインするまで自動更新を停止中',
+        saving: '保存中…',
         noWindows: 'クォータ枠のデータはまだありません。',
         providersBar: '表示するプロバイダー（ON / OFF）',
         settingsTitle: '設定・連携',
@@ -491,6 +499,23 @@ window.__ModuleLoader__.load({
       if (days > 0) return `${days}d ${hours}h`
       if (hours > 0) return `${hours}h ${mins}m`
       return `${mins}m`
+    }
+
+    function formatAgo(ms) {
+      if (!ms || !Number.isFinite(ms)) return '—'
+      const mins = Math.max(0, Math.floor((Date.now() - ms) / 60000))
+      if (mins < 1) return '<1m'
+      if (mins < 60) return `${mins}m`
+      const hours = Math.floor(mins / 60)
+      if (hours < 24) return `${hours}h ${mins % 60}m`
+      return `${Math.floor(hours / 24)}d ${hours % 24}h`
+    }
+
+    function mergePatch(base, patch) {
+      if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return patch
+      const out = { ...(base && typeof base === 'object' ? base : {}) }
+      for (const key of Object.keys(patch)) out[key] = mergePatch(out[key], patch[key])
+      return out
     }
 
     function formatClock(ms) {
@@ -939,7 +964,7 @@ window.__ModuleLoader__.load({
     }
 
     function createClientStore() {
-      let state = { snapshot: null, loading: true, refreshing: false, error: null }
+      let state = { snapshot: null, loading: true, refreshing: false, saving: false, error: null }
       const listeners = new Set()
       const emit = () => listeners.forEach((fn) => fn())
       const setState = (patch) => {
@@ -950,6 +975,8 @@ window.__ModuleLoader__.load({
       async function loadStatus() {
         try {
           const snap = await rpc('status')
+          // 保存中は楽観更新した表示を背景更新で巻き戻さない。
+          if (state.saving) return
           setState({ snapshot: snap, loading: false, error: null })
         } catch (err) {
           setState({ loading: false, error: err instanceof Error ? err.message : String(err) })
@@ -966,36 +993,56 @@ window.__ModuleLoader__.load({
         }
       }
 
-      async function updateConfig(patch) {
+      // 保存系の共通ガード: 送信中は多重送信を拒否し、saving を立てる。
+      async function runSaving(fn) {
+        if (state.saving) return { ok: false, busy: true, error: 'busy' }
+        setState({ saving: true })
         try {
-          const snap = await rpc('config', patch)
-          setState({ snapshot: snap, error: null })
-          return { ok: true, snapshot: snap }
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err)
-          setState({ error: msg })
-          return { ok: false, error: msg }
+          return await fn()
+        } finally {
+          setState({ saving: false })
         }
+      }
+
+      async function updateConfig(patch) {
+        return runSaving(async () => {
+          const prevSnap = state.snapshot
+          // 楽観更新: 先に表示へ反映し、失敗したら元に戻す。
+          if (prevSnap?.config) setState({ snapshot: { ...prevSnap, config: mergePatch(prevSnap.config, patch) } })
+          try {
+            const snap = await rpc('config', patch)
+            setState({ snapshot: snap, error: null })
+            return { ok: true, snapshot: snap }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err)
+            setState({ snapshot: prevSnap, error: msg })
+            return { ok: false, error: msg }
+          }
+        })
       }
 
       async function saveMistralCookie(cookie) {
-        try {
-          const res = await rpc('mistral-cookie', { cookie })
-          if (res?.snapshot) setState({ snapshot: res.snapshot, error: null })
-          return res
-        } catch (err) {
-          return { ok: false, error: err instanceof Error ? err.message : String(err) }
-        }
+        return runSaving(async () => {
+          try {
+            const res = await rpc('mistral-cookie', { cookie })
+            if (res?.snapshot) setState({ snapshot: res.snapshot, error: null })
+            return res
+          } catch (err) {
+            return { ok: false, error: err instanceof Error ? err.message : String(err) }
+          }
+        })
       }
 
       async function manageAgyHook(action, force = false) {
-        try {
-          const res = await rpc('agy-hook', { action, force })
-          if (res?.snapshot) setState({ snapshot: res.snapshot, error: null })
-          return res
-        } catch (err) {
-          return { ok: false, error: err instanceof Error ? err.message : String(err) }
-        }
+        return runSaving(async () => {
+          try {
+            const res = await rpc('agy-hook', { action, force })
+            if (res?.snapshot) setState({ snapshot: res.snapshot, error: null })
+            return res
+          } catch (err) {
+            return { ok: false, error: err instanceof Error ? err.message : String(err) }
+          }
+        })
       }
 
       return {
@@ -1657,7 +1704,9 @@ window.__ModuleLoader__.load({
 
     function UsagePanel({ store, t, localeService, onClose, embedded }) {
       useLocaleRevision(localeService)
-      const { snapshot, loading, refreshing, error } = useStore(store)
+      const { snapshot, loading, refreshing, saving, error } = useStore(store)
+      // 未保存（dirty）のドラフト項目は、背景更新による config 同期で上書きしない。
+      const dirtyRef = React.useRef(new Set())
       const [cookieInput, setCookieInput] = useState('')
       const [cookieMsg, setCookieMsg] = useState('')
       const [hookMsg, setHookMsg] = useState('')
@@ -1683,18 +1732,32 @@ window.__ModuleLoader__.load({
       const agyHook = snapshot?.agyHook
       const displayMode = config?.displayMode || 'remaining'
 
+      const syncDrafts = (cfg) => {
+        if (!cfg) return
+        const dirty = dirtyRef.current
+        const apply = (key, setter, value) => {
+          if (!dirty.has(key)) setter(String(value))
+        }
+        apply('interval', setIntervalDraft, cfg.refreshIntervalSec ?? 180)
+        apply('gem5h', setGem5hDraft, cfg.providers?.gemini?.budget5hTokens ?? 0)
+        apply('gemWk', setGemWkDraft, cfg.providers?.gemini?.budgetWeeklyTokens ?? 0)
+        apply('misMo', setMisMoDraft, cfg.providers?.mistral?.budgetMonthlyTokens ?? 0)
+        apply('pcFuel', setPcFuelDraft, cfg.pc?.fuelAdjustmentYen ?? -4.65)
+        apply('pcCustomRate', setPcCustomRateDraft, cfg.pc?.customUnitYenPerKwh ?? 0)
+        apply('pcBaseWatts', setPcBaseWattsDraft, cfg.pc?.baseSystemWatts ?? 55)
+        apply('pcCpuWatts', setPcCpuWattsDraft, cfg.pc?.cpuDynamicWatts ?? 85)
+        apply('pcExtraWatts', setPcExtraWattsDraft, cfg.pc?.extraWatts ?? 0)
+        apply('pcPsuEff', setPcPsuEffDraft, Math.round((cfg.pc?.psuEfficiency ?? 0.88) * 100))
+      }
+
+      // 入力時に dirty を立てる onChange を作る。
+      const editDraft = (key, setter) => (ev) => {
+        dirtyRef.current.add(key)
+        setter(ev.target.value)
+      }
+
       useEffect(() => {
-        if (!config) return
-        setIntervalDraft(String(config.refreshIntervalSec ?? 180))
-        setGem5hDraft(String(config.providers?.gemini?.budget5hTokens ?? 0))
-        setGemWkDraft(String(config.providers?.gemini?.budgetWeeklyTokens ?? 0))
-        setMisMoDraft(String(config.providers?.mistral?.budgetMonthlyTokens ?? 0))
-        setPcFuelDraft(String(config.pc?.fuelAdjustmentYen ?? -4.65))
-        setPcCustomRateDraft(String(config.pc?.customUnitYenPerKwh ?? 0))
-        setPcBaseWattsDraft(String(config.pc?.baseSystemWatts ?? 55))
-        setPcCpuWattsDraft(String(config.pc?.cpuDynamicWatts ?? 85))
-        setPcExtraWattsDraft(String(config.pc?.extraWatts ?? 0))
-        setPcPsuEffDraft(String(Math.round((config.pc?.psuEfficiency ?? 0.88) * 100)))
+        syncDrafts(config)
       }, [
         config?.refreshIntervalSec,
         config?.providers?.gemini?.budget5hTokens,
@@ -1753,7 +1816,11 @@ window.__ModuleLoader__.load({
             psuEfficiency: Number.isFinite(parsedEff) && parsedEff > 0 ? Math.min(1, Math.max(0.5, parsedEff / 100)) : 0.88,
           },
         })
-        if (res.ok) setPcMsg(t('saved'))
+        if (res.ok) {
+          for (const k of ['pcFuel', 'pcCustomRate', 'pcBaseWatts', 'pcCpuWatts', 'pcExtraWatts', 'pcPsuEff']) dirtyRef.current.delete(k)
+          syncDrafts(res.snapshot?.config)
+          setPcMsg(t('saved'))
+        }
       }
 
       const handleSaveDisplay = async () => {
@@ -1770,7 +1837,11 @@ window.__ModuleLoader__.load({
             },
           },
         })
-        if (res.ok) setSettingsMsg(t('saved'))
+        if (res.ok) {
+          for (const k of ['interval', 'gem5h', 'gemWk', 'misMo']) dirtyRef.current.delete(k)
+          syncDrafts(res.snapshot?.config)
+          setSettingsMsg(t('saved'))
+        }
       }
 
       const handleSaveCookie = async () => {
@@ -1797,7 +1868,12 @@ window.__ModuleLoader__.load({
       }
 
       const enabledOrder = order.filter((id) => Boolean(config?.providers?.[id]?.enabled))
-      const lastFetched = Math.max(0, Number(pc?.fetchedAt) || 0, ...order.map((id) => Number(providers[id]?.fetchedAt) || 0))
+      // stale 時は fetchedAt が実データ取得時刻のままなので、「最後に確認した時刻」は attemptedAt を優先する。
+      const lastFetched = Math.max(
+        0,
+        Number(pc?.fetchedAt) || 0,
+        ...order.map((id) => Number(providers[id]?.attemptedAt ?? providers[id]?.fetchedAt) || 0),
+      )
       const partnerRowOn = Boolean(config?.providers?.gemini?.enabled) && config?.providers?.gemini?.showPartnerRow !== false
 
       return h(
@@ -1846,6 +1922,7 @@ window.__ModuleLoader__.load({
                   {
                     type: 'button',
                     className: `ul-btn${displayMode === 'remaining' ? ' ul-btn--active' : ''}`,
+                    disabled: saving,
                     onClick: () => void store.updateConfig({ displayMode: 'remaining' }),
                   },
                   t('modeRemaining'),
@@ -1855,6 +1932,7 @@ window.__ModuleLoader__.load({
                   {
                     type: 'button',
                     className: `ul-btn${displayMode === 'used' ? ' ul-btn--active' : ''}`,
+                    disabled: saving,
                     onClick: () => void store.updateConfig({ displayMode: 'used' }),
                   },
                   t('modeUsed'),
@@ -1874,6 +1952,7 @@ window.__ModuleLoader__.load({
                     role: 'switch',
                     'aria-checked': isOn ? 'true' : 'false',
                     className: 'ul-toggleChip',
+                    disabled: saving,
                     onClick: () => toggleProvider(id),
                   },
                   h('span', { className: 'ul-toggleDot', 'aria-hidden': 'true' }),
@@ -1889,6 +1968,7 @@ window.__ModuleLoader__.load({
                     'aria-checked': partnerRowOn ? 'true' : 'false',
                     className: 'ul-toggleChip',
                     title: t('partnerFull'),
+                    disabled: saving,
                     onClick: togglePartnerRow,
                   },
                   h('span', { className: 'ul-toggleDot', 'aria-hidden': 'true' }),
@@ -1904,6 +1984,7 @@ window.__ModuleLoader__.load({
                     role: 'switch',
                     'aria-checked': pcEnabled ? 'true' : 'false',
                     className: 'ul-toggleChip',
+                    disabled: saving,
                     onClick: togglePc,
                   },
                   h('span', { className: 'ul-toggleDot', 'aria-hidden': 'true' }),
@@ -2031,6 +2112,12 @@ window.__ModuleLoader__.load({
               p.error?.message
                 ? h('p', { className: p.status === 'unconfigured' ? 'ul-hint' : 'ul-error' }, p.error.message)
                 : null,
+
+              p.stale ? h('p', { className: 'ul-hint' }, t('staleSince', { ago: formatAgo(p.dataFetchedAt ?? p.fetchedAt) })) : null,
+              p.retryAt && p.retryAt > Date.now()
+                ? h('p', { className: 'ul-hint' }, t('retryIn', { min: Math.max(1, Math.ceil((p.retryAt - Date.now()) / 60000)) }))
+                : null,
+              p.authPaused ? h('p', { className: 'ul-hint' }, t('authPaused')) : null,
             )
           }),
 
@@ -2185,8 +2272,8 @@ window.__ModuleLoader__.load({
                     { className: 'ul-settingHead' },
                     h('span', { className: 'ul-settingLabel' }, t('agyHookTitle')),
                     agyHook?.installed
-                      ? h('button', { type: 'button', className: 'ul-btn ul-btn--danger', onClick: () => void handleAgyHook('uninstall') }, t('agyHookUninstall'))
-                      : h('button', { type: 'button', className: 'ul-btn', onClick: () => void handleAgyHook('install') }, t('agyHookInstall')),
+                      ? h('button', { type: 'button', className: 'ul-btn ul-btn--danger', disabled: saving, onClick: () => void handleAgyHook('uninstall') }, t('agyHookUninstall'))
+                      : h('button', { type: 'button', className: 'ul-btn', disabled: saving, onClick: () => void handleAgyHook('install') }, t('agyHookInstall')),
                   ),
                   h(
                     'p',
@@ -2229,11 +2316,11 @@ window.__ModuleLoader__.load({
                     }),
                     h(
                       'button',
-                      { type: 'button', className: 'ul-btn', disabled: !cookieInput.trim(), onClick: () => void handleSaveCookie() },
+                      { type: 'button', className: 'ul-btn', disabled: saving || !cookieInput.trim(), onClick: () => void handleSaveCookie() },
                       t('mistralCookieSave'),
                     ),
                     providers.mistral?.meta?.cookieConfigured
-                      ? h('button', { type: 'button', className: 'ul-btn ul-btn--danger', onClick: () => void handleClearCookie() }, t('mistralCookieClear'))
+                      ? h('button', { type: 'button', className: 'ul-btn ul-btn--danger', disabled: saving, onClick: () => void handleClearCookie() }, t('mistralCookieClear'))
                       : null,
                   ),
                   cookieMsg ? h('p', { className: 'ul-hint' }, cookieMsg) : null,
@@ -2257,7 +2344,7 @@ window.__ModuleLoader__.load({
                         max: 900,
                         className: 'ul-input ul-input--num',
                         value: intervalDraft,
-                        onChange: (ev) => setIntervalDraft(ev.target.value),
+                        onChange: editDraft('interval', setIntervalDraft),
                       }),
                     ),
                     h(
@@ -2270,7 +2357,7 @@ window.__ModuleLoader__.load({
                         step: 100000,
                         className: 'ul-input ul-input--num',
                         value: gem5hDraft,
-                        onChange: (ev) => setGem5hDraft(ev.target.value),
+                        onChange: editDraft('gem5h', setGem5hDraft),
                       }),
                     ),
                     h(
@@ -2283,7 +2370,7 @@ window.__ModuleLoader__.load({
                         step: 500000,
                         className: 'ul-input ul-input--num',
                         value: gemWkDraft,
-                        onChange: (ev) => setGemWkDraft(ev.target.value),
+                        onChange: editDraft('gemWk', setGemWkDraft),
                       }),
                     ),
                     h(
@@ -2296,10 +2383,10 @@ window.__ModuleLoader__.load({
                         step: 500000,
                         className: 'ul-input ul-input--num',
                         value: misMoDraft,
-                        onChange: (ev) => setMisMoDraft(ev.target.value),
+                        onChange: editDraft('misMo', setMisMoDraft),
                       }),
                     ),
-                    h('button', { type: 'button', className: 'ul-btn', onClick: () => void handleSaveDisplay() }, t('save')),
+                    h('button', { type: 'button', className: 'ul-btn', disabled: saving, onClick: () => void handleSaveDisplay() }, saving ? t('saving') : t('save')),
                   ),
                   settingsMsg ? h('p', { className: 'ul-hint' }, settingsMsg) : null,
                 ),
@@ -2327,6 +2414,7 @@ window.__ModuleLoader__.load({
                               key: tierKey,
                               type: 'button',
                               className: `ul-btn${pcCfg.tariffTier === tierKey && !(pcCfg.customUnitYenPerKwh > 0) ? ' ul-btn--active' : ''}`,
+                              disabled: saving,
                               onClick: () => void store.updateConfig({ pc: { tariffTier: tierKey, customUnitYenPerKwh: 0 } }),
                             },
                             t(`pcTier${idx + 1}`),
@@ -2339,6 +2427,7 @@ window.__ModuleLoader__.load({
                             role: 'switch',
                             'aria-checked': pcCfg.includeRenewableSurcharge !== false ? 'true' : 'false',
                             className: 'ul-toggleChip',
+                            disabled: saving,
                             onClick: () =>
                               void store.updateConfig({ pc: { includeRenewableSurcharge: pcCfg.includeRenewableSurcharge === false } }),
                           },
@@ -2352,6 +2441,7 @@ window.__ModuleLoader__.load({
                             role: 'switch',
                             'aria-checked': pcCfg.gasSetDiscount !== false ? 'true' : 'false',
                             className: 'ul-toggleChip',
+                            disabled: saving,
                             onClick: () => void store.updateConfig({ pc: { gasSetDiscount: pcCfg.gasSetDiscount === false } }),
                           },
                           h('span', { className: 'ul-toggleDot', 'aria-hidden': 'true' }),
@@ -2370,7 +2460,7 @@ window.__ModuleLoader__.load({
                             step: 0.01,
                             className: 'ul-input ul-input--num',
                             value: pcFuelDraft,
-                            onChange: (ev) => setPcFuelDraft(ev.target.value),
+                            onChange: editDraft('pcFuel', setPcFuelDraft),
                           }),
                         ),
                         h(
@@ -2383,7 +2473,7 @@ window.__ModuleLoader__.load({
                             step: 0.05,
                             className: 'ul-input ul-input--num',
                             value: pcCustomRateDraft,
-                            onChange: (ev) => setPcCustomRateDraft(ev.target.value),
+                            onChange: editDraft('pcCustomRate', setPcCustomRateDraft),
                           }),
                         ),
                         h(
@@ -2397,7 +2487,7 @@ window.__ModuleLoader__.load({
                             step: 5,
                             className: 'ul-input ul-input--num',
                             value: pcBaseWattsDraft,
-                            onChange: (ev) => setPcBaseWattsDraft(ev.target.value),
+                            onChange: editDraft('pcBaseWatts', setPcBaseWattsDraft),
                           }),
                         ),
                         h(
@@ -2411,7 +2501,7 @@ window.__ModuleLoader__.load({
                             step: 5,
                             className: 'ul-input ul-input--num',
                             value: pcCpuWattsDraft,
-                            onChange: (ev) => setPcCpuWattsDraft(ev.target.value),
+                            onChange: editDraft('pcCpuWatts', setPcCpuWattsDraft),
                           }),
                         ),
                         h(
@@ -2425,7 +2515,7 @@ window.__ModuleLoader__.load({
                             step: 5,
                             className: 'ul-input ul-input--num',
                             value: pcExtraWattsDraft,
-                            onChange: (ev) => setPcExtraWattsDraft(ev.target.value),
+                            onChange: editDraft('pcExtraWatts', setPcExtraWattsDraft),
                           }),
                         ),
                         h(
@@ -2439,10 +2529,10 @@ window.__ModuleLoader__.load({
                             step: 1,
                             className: 'ul-input ul-input--num',
                             value: pcPsuEffDraft,
-                            onChange: (ev) => setPcPsuEffDraft(ev.target.value),
+                            onChange: editDraft('pcPsuEff', setPcPsuEffDraft),
                           }),
                         ),
-                        h('button', { type: 'button', className: 'ul-btn', onClick: () => void handleSavePc() }, t('save')),
+                        h('button', { type: 'button', className: 'ul-btn', disabled: saving, onClick: () => void handleSavePc() }, saving ? t('saving') : t('save')),
                       ),
                       pcMsg ? h('p', { className: 'ul-hint' }, pcMsg) : null,
                     )

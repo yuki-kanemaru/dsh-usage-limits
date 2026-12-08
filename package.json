@@ -1,6 +1,6 @@
 {
   "name": "dsh-usage-limits",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Displays ChatGPT, Claude, Gemini (Antigravity), Mistral usage limits and PC telemetry (CPU/RAM/GPU, uptime, myTOKYOGAS estimated electricity cost) in the DeepSeek Harness left sidebar footer.",
   "license": "MIT",
   "author": "yuki-kanemaru",
@@ -32,7 +32,7 @@
   "icon": "icon.svg",
   "scripts": {
     "test": "node --test tests/*.test.mjs",
-    "check": "node --check index.js && node --check client.js && node --check lib/config-store.js && node --check lib/http-body.js && node --check lib/usage-tracker.js && node --check lib/pc-monitor.js && node --check lib/agy-hook-setup.js && node --check lib/providers/chatgpt.js && node --check lib/providers/claude.js && node --check lib/providers/gemini.js && node --check lib/providers/mistral.js && node --check scripts/agy-statusline-hook.mjs"
+    "check": "node --check index.js && node --check client.js && node --check lib/config-store.js && node --check lib/http-body.js && node --check lib/backoff.js && node --check lib/usage-tracker.js && node --check lib/pc-monitor.js && node --check lib/agy-hook-setup.js && node --check lib/providers/chatgpt.js && node --check lib/providers/claude.js && node --check lib/providers/gemini.js && node --check lib/providers/mistral.js && node --check scripts/agy-statusline-hook.mjs"
   },
   "exports": {
     ".": "./index.js",

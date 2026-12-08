@@ -8,7 +8,9 @@
  * routes for the left sidebar footer widget and detail panel.
  */
 import { statSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { computeBackoffMs } from './lib/backoff.js'
 import { createConfigStore, PROVIDER_IDS } from './lib/config-store.js'
 import { readRequestBody } from './lib/http-body.js'
 import { createUsageTracker } from './lib/usage-tracker.js'
@@ -60,8 +62,14 @@ export function createUsageLimitsService(options = {}) {
   const getDetectedGeminiPlan = typeof options.getDetectedGeminiPlan === 'function' ? options.getDetectedGeminiPlan : () => null
   const fetchImpl = typeof options.fetchImpl === 'function' ? options.fetchImpl : fetch
 
+  const nowFn = typeof options.now === 'function' ? options.now : Date.now
+  const chatgptAuthFile = options.chatgptAuthFile || join(homedir(), '.codex', 'auth.json')
+  const claudeCredentialsFile = options.claudeCredentialsFile || join(homedir(), '.claude', '.credentials.json')
+
   const lastSnapshots = new Map()
   const lastGoodSnapshots = new Map()
+  // プロバイダー別のバックオフ状態: { failures, nextAllowedAt, authBlocked, authKey }
+  const backoffStates = new Map()
   const inFlight = new Map()
   const fetchedWithoutCredentials = new Set()
   let lastAgyCacheMtimeMs = 0
@@ -114,37 +122,98 @@ export function createUsageLimitsService(options = {}) {
     return mtime > 0 && mtime !== lastAgyCacheMtimeMs
   }
 
+  // 認証情報ファイルの mtime（認証切れ停止の解除判定用）。ファイル由来でないプロバイダーは ''。
+  function readAuthKey(id) {
+    const file = id === 'chatgpt' ? chatgptAuthFile : id === 'claude' ? claudeCredentialsFile : null
+    if (!file) return ''
+    try {
+      return String(statSync(file).mtimeMs)
+    } catch {
+      return 'missing'
+    }
+  }
+
+  // 自動更新を見送るべきか（バックオフ中、または認証切れで停止中）。
+  function shouldSkipRefresh(id, nowMs) {
+    const st = backoffStates.get(id)
+    if (!st) return false
+    if (st.authBlocked) {
+      if (readAuthKey(id) !== st.authKey) {
+        backoffStates.delete(id)
+        return false
+      }
+      return true
+    }
+    return st.nextAllowedAt > nowMs
+  }
+
+  // 取得結果からバックオフ状態を更新する（429=指数バックオフ / 認証切れ=停止 / それ以外=リセット）。
+  function recordOutcome(id, result, nowMs) {
+    if (result.status === 'auth_expired') {
+      backoffStates.set(id, { failures: 0, nextAllowedAt: 0, authBlocked: true, authKey: readAuthKey(id) })
+    } else if (result.status === 'rate_limited' && result.error?.code === 'RATE_LIMITED') {
+      const failures = (backoffStates.get(id)?.failures || 0) + 1
+      const waitMs = computeBackoffMs(failures, result.retryAfterMs)
+      backoffStates.set(id, { failures, nextAllowedAt: nowMs + waitMs, authBlocked: false, authKey: '' })
+    } else {
+      backoffStates.delete(id)
+    }
+  }
+
   function mergeWithStale(id, next) {
     if (next.status === 'ok' && (next.windows.length > 0 || next.credits || next.spend || next.source === 'statusline')) {
-      lastGoodSnapshots.set(id, next)
-      lastSnapshots.set(id, next)
-      return next
+      const fresh = { ...next, dataFetchedAt: next.fetchedAt, attemptedAt: next.fetchedAt }
+      lastGoodSnapshots.set(id, fresh)
+      lastSnapshots.set(id, fresh)
+      return fresh
     }
     if ((next.status === 'error' || next.status === 'rate_limited') && next.windows.length === 0) {
       const good = lastGoodSnapshots.get(id)
       if (good && good.windows.length > 0) {
+        // fetchedAt は実データ取得時刻のまま据え置く。今回の試行時刻と失敗内容は別フィールドで併記する。
         const merged = {
           ...good,
-          fetchedAt: next.fetchedAt,
+          fetchedAt: good.fetchedAt,
+          dataFetchedAt: good.dataFetchedAt ?? good.fetchedAt,
+          attemptedAt: next.fetchedAt,
           stale: true,
           status: next.status === 'rate_limited' ? 'rate_limited' : good.status,
           error: next.error,
+          lastError: next.error,
         }
         lastSnapshots.set(id, merged)
         return merged
       }
     }
-    lastSnapshots.set(id, next)
-    return next
+    const plain = {
+      ...next,
+      dataFetchedAt: next.status === 'ok' ? next.fetchedAt : null,
+      attemptedAt: next.fetchedAt,
+      lastError: next.error ?? null,
+    }
+    lastSnapshots.set(id, plain)
+    return plain
   }
 
-  async function refreshOne(id) {
+  // 手動操作・設定変更・認証情報の更新などで、バックオフ／認証切れ停止を解除する。
+  function clearBackoff(id) {
+    if (id) backoffStates.delete(id)
+    else backoffStates.clear()
+  }
+
+  // opts.auto=true は周期更新: バックオフ中・認証切れ停止中は取得を見送り、前回のスナップショットを返す。
+  // 既定（手動 refresh など）はバックオフを無視して実行する。
+  async function refreshOne(id, opts = {}) {
     const cfg = configStore.get()
     const pCfg = cfg.providers[id]
     if (!pCfg || pCfg.enabled !== true) {
       const snap = disabledProviderSnapshot(id)
       lastSnapshots.set(id, snap)
       return snap
+    }
+
+    if (opts.auto === true && lastSnapshots.has(id) && shouldSkipRefresh(id, nowFn())) {
+      return lastSnapshots.get(id)
     }
 
     if (inFlight.has(id)) {
@@ -161,9 +230,9 @@ export function createUsageLimitsService(options = {}) {
         }
         let result
         if (id === 'chatgpt') {
-          result = await fetchChatGptQuota({ fetchImpl })
+          result = await fetchChatGptQuota({ fetchImpl, authFile: chatgptAuthFile, now: nowFn() })
         } else if (id === 'claude') {
-          result = await fetchClaudeQuota({ fetchImpl, credentials })
+          result = await fetchClaudeQuota({ fetchImpl, credentials, credentialsFile: claudeCredentialsFile, now: nowFn() })
         } else if (id === 'gemini') {
           const mtimeBefore = readAgyCacheMtimeMs()
           result = await fetchGeminiQuota({
@@ -183,6 +252,7 @@ export function createUsageLimitsService(options = {}) {
         } else {
           return disabledProviderSnapshot(id)
         }
+        recordOutcome(id, result, nowFn())
         return mergeWithStale(id, result)
       } catch (err) {
         return mergeWithStale(id, {
@@ -240,21 +310,31 @@ export function createUsageLimitsService(options = {}) {
     return pcInFlight
   }
 
-  async function refresh(targetProvider) {
+  // opts.auto=true は周期更新（バックオフ・認証切れ停止を尊重）。省略時はユーザー操作として扱い無視する。
+  async function refresh(targetProvider, opts = {}) {
+    const auto = opts.auto === true
     if (targetProvider === 'pc') {
       await refreshPc(true)
       return getSnapshot()
     }
     if (targetProvider && PROVIDER_IDS.includes(targetProvider)) {
-      await refreshOne(targetProvider)
+      await refreshOne(targetProvider, { auto })
       return getSnapshot()
     }
-    await Promise.allSettled([...PROVIDER_IDS.map((id) => refreshOne(id)), refreshPc(true)])
+    await Promise.allSettled([...PROVIDER_IDS.map((id) => refreshOne(id, { auto })), refreshPc(true)])
     return getSnapshot()
+  }
+
+  // 次回の自動再試行時刻（バックオフ中のみ。認証切れ停止中は null）。
+  function retryAtFor(id, nowMs) {
+    const st = backoffStates.get(id)
+    if (!st || st.authBlocked) return null
+    return st.nextAllowedAt > nowMs ? st.nextAllowedAt : null
   }
 
   function getSnapshot() {
     const cfg = configStore.get()
+    const nowMs = nowFn()
     const providers = {}
     for (const id of PROVIDER_IDS) {
       const enabled = cfg.providers[id]?.enabled === true
@@ -262,10 +342,13 @@ export function createUsageLimitsService(options = {}) {
         providers[id] = disabledProviderSnapshot(id)
       } else if (lastSnapshots.has(id)) {
         const snap = lastSnapshots.get(id)
+        const retryAt = retryAtFor(id, nowMs)
+        const authPaused = backoffStates.get(id)?.authBlocked === true
+        const base = retryAt || authPaused ? { ...snap, retryAt, authPaused } : snap
         if (id === 'gemini' || id === 'mistral') {
-          providers[id] = { ...snap, tracker: tracker.summarize(id) }
+          providers[id] = { ...base, tracker: tracker.summarize(id) }
         } else {
-          providers[id] = snap
+          providers[id] = base
         }
       } else {
         providers[id] = {
@@ -304,24 +387,33 @@ export function createUsageLimitsService(options = {}) {
     const newlyEnabled = PROVIDER_IDS.filter(
       (id) => next.providers[id]?.enabled === true && prev.providers[id]?.enabled !== true,
     )
-    if (newlyEnabled.length > 0) {
-      await Promise.allSettled(newlyEnabled.map((id) => refreshOne(id)))
+    // 設定変更は即応答する。再取得は待たずにバックグラウンドで行い、結果は次回のスナップショットに反映する。
+    const toRefresh = new Set(newlyEnabled)
+    for (const id of newlyEnabled) {
+      // 無効化時の 'disabled' スナップショットが残らないよう、loading 表示に戻す。
+      lastSnapshots.delete(id)
+      clearBackoff(id)
     }
     if (
       next.providers.gemini.budget5hTokens !== prev.providers.gemini.budget5hTokens ||
       next.providers.gemini.budgetWeeklyTokens !== prev.providers.gemini.budgetWeeklyTokens
     ) {
-      await refreshOne('gemini')
+      toRefresh.add('gemini')
     }
     if (
       next.providers.mistral.budgetMonthlyTokens !== prev.providers.mistral.budgetMonthlyTokens ||
       next.providers.mistral.adminBaseURL !== prev.providers.mistral.adminBaseURL ||
       next.providers.mistral.apiBaseURL !== prev.providers.mistral.apiBaseURL
     ) {
-      await refreshOne('mistral')
+      toRefresh.add('mistral')
+      clearBackoff('mistral')
     }
-    if (next.pc.enabled && JSON.stringify(next.pc) !== JSON.stringify(prev.pc)) {
-      await refreshPc(true)
+    for (const id of toRefresh) {
+      void refreshOne(id).catch(() => {})
+    }
+    // pc 設定が patch に含まれるときだけ比較する（無関係な更新での JSON 比較を避ける）。
+    if (patch && typeof patch.pc === 'object' && next.pc.enabled && JSON.stringify(next.pc) !== JSON.stringify(prev.pc)) {
+      void refreshPc(true).catch(() => {})
     }
     return getSnapshot()
   }
@@ -338,6 +430,7 @@ export function createUsageLimitsService(options = {}) {
     } else {
       await credentials.set(ref, trimmed)
     }
+    clearBackoff('mistral')
     await refreshOne('mistral')
     return {
       ok: true,
@@ -357,6 +450,7 @@ export function createUsageLimitsService(options = {}) {
       outcome = { ok: true, ...inspectAgyHook({ dataDir: configStore.dataDir }) }
     }
     invalidateAgyHookCache()
+    clearBackoff('gemini')
     await refreshOne('gemini')
     return {
       ...outcome,
@@ -375,6 +469,7 @@ export function createUsageLimitsService(options = {}) {
     getSnapshot,
     refresh,
     refreshOne,
+    clearBackoff,
     refreshPc,
     hasNewerAgyCache,
     noteStatusRequest,
@@ -453,9 +548,11 @@ export function apply(ctx) {
           const keyRef = cur.providers.mistral?.apiKeyEnv || 'MISTRAL_API_KEY'
           const cookieRef = cur.providers.mistral?.adminCookieEnv || 'MISTRAL_ADMIN_COOKIE'
           if ((ref === keyRef || ref === cookieRef) && cur.providers.mistral?.enabled) {
+            service.clearBackoff('mistral')
             void service.refreshOne('mistral')
           }
           if (ref === 'CLAUDE_CODE_OAUTH_TOKEN' && cur.providers.claude?.enabled) {
+            service.clearBackoff('claude')
             void service.refreshOne('claude')
           }
         })
@@ -563,7 +660,7 @@ export function apply(ctx) {
       const intervalMs = (service.configStore.get().refreshIntervalSec || 180) * 1000
       if (Date.now() - lastPollAt >= intervalMs) {
         lastPollAt = Date.now()
-        void service.refresh()
+        void service.refresh(undefined, { auto: true })
       } else {
         if (service.hasNewerAgyCache()) {
           void service.refreshOne('gemini')
@@ -597,7 +694,7 @@ export function apply(ctx) {
       const tasks = []
       for (const id of ['mistral', 'claude']) {
         if (snap.providers[id]?.enabled && service.needsCredentialRetry(id)) {
-          tasks.push(service.refreshOne(id))
+          tasks.push(service.refreshOne(id, { auto: true }))
         }
       }
       if (service.hasNewerAgyCache()) {

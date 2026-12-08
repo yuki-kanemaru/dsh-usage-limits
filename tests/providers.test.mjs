@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, statSync, utimesSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -520,6 +521,208 @@ test('認可ガードが無い場合は変更系ルートを403で拒否し、GE
     assert.equal((await call('POST', '/_dsh/dsh-usage-limits/refresh')).status, 403)
     assert.equal((await call('GET', '/_dsh/dsh-usage-limits/nope')).status, 404)
     void prev
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// ---- 第2段階: バックオフ / JWT 事前判定 / mergeWithStale / 即応答 / hook ----
+
+function fakeJwt(expSec) {
+  const enc = (o) => Buffer.from(JSON.stringify(o)).toString('base64url')
+  return `${enc({ alg: 'none' })}.${enc({ exp: expSec })}.sig`
+}
+
+function writeCodexAuth(dir, expSec, name = 'auth.json') {
+  const file = join(dir, name)
+  writeFileSync(file, JSON.stringify({ tokens: { access_token: fakeJwt(expSec), account_id: 'acct' } }), 'utf8')
+  return file
+}
+
+test('429 は指数バックオフ（Retry-After 優先）で周期更新を見送り、手動 refresh と成功でリセットされる', async () => {
+  const dir = makeTmpDir()
+  try {
+    let now = 1_000_000_000_000
+    const authFile = writeCodexAuth(dir, Math.floor(now / 1000) + 3600)
+    let calls = 0
+    let mode = '429'
+    let retryAfter = null
+    const svc = createUsageLimitsService({
+      dataDir: dir,
+      now: () => now,
+      chatgptAuthFile: authFile,
+      fetchImpl: async () => {
+        calls += 1
+        if (mode === '429') {
+          return new Response('{}', { status: 429, headers: retryAfter ? { 'retry-after': retryAfter } : {} })
+        }
+        return new Response(JSON.stringify({ rate_limit: { primary_window: { used_percent: 10 } } }), { status: 200 })
+      },
+    })
+    svc.configStore.update({ providers: { chatgpt: { enabled: true } } })
+
+    await svc.refreshOne('chatgpt', { auto: true })
+    assert.equal(calls, 1)
+    assert.equal(svc.getSnapshot().providers.chatgpt.retryAt, now + 5 * 60_000)
+    // バックオフ中の周期更新は fetch しない。
+    await svc.refreshOne('chatgpt', { auto: true })
+    assert.equal(calls, 1)
+    // 手動 refresh は無視して実行し、2 回目の 429 は 10 分。
+    await svc.refreshOne('chatgpt')
+    assert.equal(calls, 2)
+    assert.equal(svc.getSnapshot().providers.chatgpt.retryAt, now + 10 * 60_000)
+    // 期限後は周期更新が再開し、Retry-After（秒）を優先する。
+    now += 11 * 60_000
+    retryAfter = '90'
+    await svc.refreshOne('chatgpt', { auto: true })
+    assert.equal(calls, 3)
+    assert.equal(svc.getSnapshot().providers.chatgpt.retryAt, now + 90_000)
+    // Retry-After は 30 分で頭打ち（HTTP 日付形式）。
+    now += 2 * 60_000
+    retryAfter = new Date(now + 3 * 3600_000).toUTCString()
+    await svc.refreshOne('chatgpt', { auto: true })
+    assert.equal(svc.getSnapshot().providers.chatgpt.retryAt, now + 30 * 60_000)
+    // 成功でリセット。
+    mode = 'ok'
+    await svc.refreshOne('chatgpt')
+    const snap = svc.getSnapshot().providers.chatgpt
+    assert.equal(snap.status, 'ok')
+    assert.equal(snap.retryAt ?? null, null)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('認証切れは自動再試行を止め、認証ファイル更新または手動 refresh で解除される', async () => {
+  const dir = makeTmpDir()
+  try {
+    const nowMs = Date.now()
+    const authFile = writeCodexAuth(dir, Math.floor(nowMs / 1000) + 3600)
+    let calls = 0
+    const svc = createUsageLimitsService({
+      dataDir: dir,
+      chatgptAuthFile: authFile,
+      fetchImpl: async () => {
+        calls += 1
+        return new Response('{}', { status: 401 })
+      },
+    })
+    svc.configStore.update({ providers: { chatgpt: { enabled: true } } })
+    await svc.refreshOne('chatgpt', { auto: true })
+    assert.equal(calls, 1)
+    assert.equal(svc.getSnapshot().providers.chatgpt.status, 'auth_expired')
+    assert.equal(svc.getSnapshot().providers.chatgpt.authPaused, true)
+    await svc.refreshOne('chatgpt', { auto: true })
+    assert.equal(calls, 1)
+    // 認証ファイルの mtime が変わると解除される。
+    const future = new Date(Date.now() + 5000)
+    utimesSync(authFile, future, future)
+    await svc.refreshOne('chatgpt', { auto: true })
+    assert.equal(calls, 2)
+    // 手動 refresh は常に実行する。
+    await svc.refreshOne('chatgpt')
+    assert.equal(calls, 3)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('ChatGPT は JWT exp が期限切れ（+30秒の余裕込み）なら fetch せず auth_expired を返す', async () => {
+  const dir = makeTmpDir()
+  try {
+    const nowMs = 1_800_000_000_000
+    let calls = 0
+    const fetchImpl = async () => {
+      calls += 1
+      return new Response('{}', { status: 200 })
+    }
+    const expired = await fetchChatGptQuota({ authFile: writeCodexAuth(dir, nowMs / 1000 + 10, 'a.json'), now: nowMs, fetchImpl })
+    assert.equal(expired.status, 'auth_expired')
+    assert.equal(calls, 0)
+    const valid = await fetchChatGptQuota({ authFile: writeCodexAuth(dir, nowMs / 1000 + 600, 'b.json'), now: nowMs, fetchImpl })
+    assert.equal(valid.status !== 'auth_expired', true)
+    assert.equal(calls, 1)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('mergeWithStale は fetchedAt を上書きせず dataFetchedAt / attemptedAt / lastError を併記する', async () => {
+  const dir = makeTmpDir()
+  try {
+    let now = 1_000_000_000_000
+    const authFile = writeCodexAuth(dir, Math.floor(now / 1000) + 7200)
+    let ok = true
+    const svc = createUsageLimitsService({
+      dataDir: dir,
+      now: () => now,
+      chatgptAuthFile: authFile,
+      fetchImpl: async () =>
+        ok
+          ? new Response(JSON.stringify({ rate_limit: { primary_window: { used_percent: 20 } } }), { status: 200 })
+          : new Response('{}', { status: 500 }),
+    })
+    svc.configStore.update({ providers: { chatgpt: { enabled: true } } })
+    const first = await svc.refreshOne('chatgpt')
+    assert.equal(first.dataFetchedAt, now)
+    ok = false
+    now += 60_000
+    const stale = await svc.refreshOne('chatgpt')
+    assert.equal(stale.stale, true)
+    assert.equal(stale.fetchedAt, first.fetchedAt)
+    assert.equal(stale.dataFetchedAt, first.fetchedAt)
+    assert.equal(stale.attemptedAt, now)
+    assert.equal(stale.lastError.code, 'HTTP_ERROR')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('updateConfig は再取得を待たずに更新後スナップショットを即返す', async () => {
+  const dir = makeTmpDir()
+  try {
+    let release
+    const gate = new Promise((resolve) => {
+      release = resolve
+    })
+    const svc = createUsageLimitsService({
+      dataDir: dir,
+      chatgptAuthFile: writeCodexAuth(dir, Math.floor(Date.now() / 1000) + 3600),
+      fetchImpl: async () => {
+        await gate
+        return new Response('{}', { status: 500 })
+      },
+    })
+    const snap = await Promise.race([
+      svc.updateConfig({ providers: { chatgpt: { enabled: true } } }),
+      new Promise((resolve) => setTimeout(() => resolve('timeout'), 1000)),
+    ])
+    assert.notEqual(snap, 'timeout')
+    assert.equal(snap.config.providers.chatgpt.enabled, true)
+    release()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('statusLine フック: 同一内容は書き込みをスキップし、サイズ超過は何も書かず終了する', () => {
+  const dir = makeTmpDir()
+  try {
+    const script = join(process.cwd(), 'scripts', 'agy-statusline-hook.mjs')
+    const run = (input) =>
+      spawnSync(process.execPath, [script], { input, env: { ...process.env, DSH_USAGE_LIMITS_DATA_DIR: dir }, timeout: 10000 })
+    const cache = join(dir, 'agy-quota-cache.json')
+    const payload = JSON.stringify({ quota: { 'gemini-5h': { remaining_fraction: 0.5 } } })
+    assert.equal(run(payload).status, 0)
+    const firstMtime = statSync(cache).mtimeMs
+    const old = new Date(firstMtime - 60_000)
+    utimesSync(cache, old, old)
+    assert.equal(run(payload).status, 0)
+    assert.equal(statSync(cache).mtimeMs, old.getTime())
+    // 上限超過（512KB 超）は parse を諦めて終了コード 0。
+    const big = run('x'.repeat(600 * 1024))
+    assert.equal(big.status, 0)
+    assert.equal(statSync(cache).mtimeMs, old.getTime())
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

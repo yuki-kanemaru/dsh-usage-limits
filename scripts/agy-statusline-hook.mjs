@@ -93,10 +93,27 @@ function main() {
   const chunks = []
   let totalBytes = 0
   const MAX_BYTES = 512 * 1024
+  const TIMEOUT_MS = 2000
+  let finished = false
+
+  // stdin が閉じない場合に TUI を巻き込まないよう、2 秒で強制終了する（unref しない）。正常終了時は clear。
+  const killTimer = setTimeout(() => process.exit(0), TIMEOUT_MS)
+  const finish = () => {
+    if (finished) return
+    finished = true
+    clearTimeout(killTimer)
+    process.exit(0)
+  }
 
   process.stdin.on('data', (chunk) => {
+    if (finished) return
     totalBytes += chunk.length
-    if (totalBytes <= MAX_BYTES) chunks.push(chunk)
+    // 上限超過は途中まで読んでも不完全な JSON なので、即座に parse を諦めて終了する。
+    if (totalBytes > MAX_BYTES) {
+      finish()
+      return
+    }
+    chunks.push(chunk)
   })
 
   process.stdin.on('end', () => {
@@ -133,14 +150,28 @@ function main() {
         quota: hasNewQuota ? cleanQuota : existingQuota,
       }
 
+      // quota 部分が既存キャッシュと同一なら書き込みをスキップ（不要な mtime 更新・再読込を避ける）。
+      const current = existing || readExistingCache(cachePath)
+      if (
+        current &&
+        JSON.stringify(current.quota ?? {}) === JSON.stringify(snapshot.quota) &&
+        (current.planTier ?? null) === snapshot.planTier &&
+        JSON.stringify(current.model ?? null) === JSON.stringify(snapshot.model)
+      ) {
+        return
+      }
+
       writeCacheSafe(cachePath, snapshot)
     } catch {
       // Never fail Antigravity CLI statusLine rendering.
+    } finally {
+      finish()
     }
   })
 
   process.stdin.on('error', () => {
     // Ignore stdin errors.
+    finish()
   })
 }
 
