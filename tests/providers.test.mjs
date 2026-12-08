@@ -715,14 +715,17 @@ test('statusLine フック: 同一内容は書き込みをスキップし、サ�
     const payload = JSON.stringify({ quota: { 'gemini-5h': { remaining_fraction: 0.5 } } })
     assert.equal(run(payload).status, 0)
     const firstMtime = statSync(cache).mtimeMs
-    const old = new Date(firstMtime - 60_000)
+    // 整数秒に丸めた時刻を設定し、FS/stat 変換の浮動小数誤差（例: …371.999）を避ける。
+    const old = new Date(Math.floor(firstMtime / 1000) * 1000 - 60_000)
     utimesSync(cache, old, old)
+    const assertMtimeUnchanged = () =>
+      assert.ok(Math.abs(statSync(cache).mtimeMs - old.getTime()) < 1, `mtime changed: ${statSync(cache).mtimeMs}`)
     assert.equal(run(payload).status, 0)
-    assert.equal(statSync(cache).mtimeMs, old.getTime())
+    assertMtimeUnchanged()
     // 上限超過（512KB 超）は parse を諦めて終了コード 0。
     const big = run('x'.repeat(600 * 1024))
     assert.equal(big.status, 0)
-    assert.equal(statSync(cache).mtimeMs, old.getTime())
+    assertMtimeUnchanged()
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
