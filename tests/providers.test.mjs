@@ -116,6 +116,62 @@ test('Claude adapter handles missing auth cleanly and parses five_hour / seven_d
   }
 })
 
+test('Claude adapter refreshes an expired access token, retries, and writes rotated tokens back', async () => {
+  const dir = makeTmpDir()
+  try {
+    const credFile = join(dir, '.credentials.json')
+    const now = 1_800_000_000_000
+    writeFileSync(
+      credFile,
+      JSON.stringify({
+        claudeAiOauth: {
+          accessToken: 'old-access',
+          refreshToken: 'old-refresh',
+          expiresAt: now - 1000,
+          scopes: ['user:profile', 'user:inference'],
+          subscriptionType: 'pro',
+        },
+        other: { keep: true },
+      }),
+      'utf8',
+    )
+    const calls = []
+    const fetchImpl = async (url, init) => {
+      calls.push({ url, init })
+      if (String(url).includes('/oauth/token')) {
+        const body = JSON.parse(init.body)
+        assert.equal(body.grant_type, 'refresh_token')
+        assert.equal(body.refresh_token, 'old-refresh')
+        return new Response(JSON.stringify({ access_token: 'new-access', refresh_token: 'new-refresh', expires_in: 28800 }), { status: 200 })
+      }
+      if (init.headers.Authorization !== 'Bearer new-access') return new Response('{}', { status: 401 })
+      return new Response(JSON.stringify({ five_hour: { utilization: 10 } }), { status: 200 })
+    }
+    const result = await fetchClaudeQuota({ env: {}, credentialsFile: credFile, fetchImpl, now })
+    assert.equal(result.status, 'ok')
+    assert.equal(calls.filter((c) => String(c.url).includes('/oauth/token')).length, 1)
+    const saved = JSON.parse(readFileSync(credFile, 'utf8'))
+    assert.equal(saved.claudeAiOauth.accessToken, 'new-access')
+    assert.equal(saved.claudeAiOauth.refreshToken, 'new-refresh')
+    assert.equal(saved.claudeAiOauth.expiresAt, now + 28800 * 1000)
+    assert.equal(saved.claudeAiOauth.subscriptionType, 'pro')
+    assert.deepEqual(saved.other, { keep: true })
+
+    // 期限内でも 401 なら一度だけリフレッシュして再試行する。リフレッシュ失敗なら auth_expired。
+    writeFileSync(
+      credFile,
+      JSON.stringify({ claudeAiOauth: { accessToken: 'bad', refreshToken: 'r', expiresAt: now + 3_600_000 } }),
+      'utf8',
+    )
+    const failing = async (url) =>
+      String(url).includes('/oauth/token') ? new Response('{}', { status: 400 }) : new Response('{}', { status: 401 })
+    const expired = await fetchClaudeQuota({ env: {}, credentialsFile: credFile, fetchImpl: failing, now })
+    assert.equal(expired.status, 'auth_expired')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('Gemini adapter separates Gemini primary buckets and 3p-* partner buckets', async () => {
   const dir = makeTmpDir()
   try {
